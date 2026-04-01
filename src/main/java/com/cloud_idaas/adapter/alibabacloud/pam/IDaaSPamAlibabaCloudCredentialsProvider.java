@@ -76,7 +76,7 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
             throw new IllegalArgumentException("idaas Instance Id cannot be empty.");
         }
         this.developerApiEndpoint = builder.developerApiEndpoint;
-        this.developerApiPath = String.format(builder.developerApiPath, this.idaasInstanceId);
+        this.developerApiPath = String.format(RequestConstants.OBTAIN_ACCESS_CREDENTIAL_PATH, this.idaasInstanceId);
     }
 
     public static Builder builder() {
@@ -98,7 +98,7 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         this.oidcToken = token;
         Map<String, String> queries = new HashMap<>();
         queries.put(RequestConstants.CLOUD_ACCOUNT_ROLE_EXTERNAL_ID, this.roleArn);
-        String url = RequestUtil.composeUrl(this.developerApiEndpoint, this.developerApiPath, queries, HttpConstants.HTTPS);
+        String url = RequestUtil.composeUrl(this.developerApiEndpoint, this.developerApiPath, queries);
         Map<String, List<String>> headers = new HashMap<>();
         headers.put(HttpConstants.AUTHORIZATION_HEADER, Collections.singletonList(HttpConstants.BEARER + HttpConstants.SPACE + HttpConstants.SPACE + token));
         HttpRequest httpRequest = new HttpRequest.Builder()
@@ -219,8 +219,6 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
 
         Builder developerApiEndpoint(String developerApiEndpoint);
 
-        Builder developerApiPath(String developerApiPath);
-
         @Override
         IDaaSPamAlibabaCloudCredentialsProvider build();
     }
@@ -235,7 +233,6 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         private Integer connectionTimeout;
         private Integer readTimeout;
         private String developerApiEndpoint;
-        private String developerApiPath;
 
         @Override
         public Builder durationSeconds(Integer durationSeconds) {
@@ -276,12 +273,6 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         @Override
         public Builder developerApiEndpoint(String developerApiEndpoint) {
             this.developerApiEndpoint = developerApiEndpoint;
-            return this;
-        }
-
-        @Override
-        public Builder developerApiPath(String developerApiPath) {
-            this.developerApiPath = developerApiPath;
             return this;
         }
 
