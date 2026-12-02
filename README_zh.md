@@ -3,7 +3,7 @@
 [![Java Version](https://img.shields.io/badge/java-8%2B-blue)](https://www.java.com/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Development Status](https://img.shields.io/badge/status-Beta-orange)](https://github.com/cloud-idaas/idaas-java-akless-alibabacloud-adapter)
-[![Version](https://img.shields.io/badge/version-0.0.2--beta-blue)](https://github.com/cloud-idaas/idaas-java-akless-alibabacloud-adapter)
+[![Version](https://img.shields.io/badge/version-0.0.3--beta-blue)](https://github.com/cloud-idaas/idaas-java-akless-alibabacloud-adapter)
 
 简体中文 | [English](README.md)
 
@@ -20,7 +20,7 @@ IDaaS（身份即服务）AKless 适配器的 Java SDK —— 通过 IDaaS PAM�
 
 - Java >= 8
 - 依赖：
-  - idaas-java-core-sdk >= 0.0.6-beta
+  - idaas-java-core-sdk >= 0.0.9-beta
 
 ## 安装
 
@@ -30,7 +30,7 @@ IDaaS（身份即服务）AKless 适配器的 Java SDK —— 通过 IDaaS PAM�
 <dependency>
     <groupId>com.cloud-idaas</groupId>
     <artifactId>idaas-java-akless-alibabacloud-adapter</artifactId>
-    <version>0.0.2-beta</version>
+    <version>0.0.3-beta</version>
 </dependency>
 ```
 

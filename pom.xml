@@ -11,7 +11,7 @@
     </parent>
 
     <artifactId>idaas-java-akless-alibabacloud-adapter</artifactId>
-    <version>0.0.2-beta</version>
+    <version>0.0.3-beta</version>
     <packaging>jar</packaging>
 
     <name>idaas-java-akless-alibabacloud-adapter</name>
@@ -36,6 +36,25 @@
         <connection>https://github.com/cloud-idaas/idaas-java-akless-alibabacloud-adapter.git</connection>
         <developerConnection>https://github.com/cloud-idaas</developerConnection>
     </scm>
+
+    <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <excludes>
+                    <exclude>com/cloud_idaas/adapter/alibabacloud/pam/version.properties</exclude>
+                </excludes>
+            </resource>
+            <resource>
+                <directory>src/main/resources</directory>
+                <filtering>true</filtering>
+                <includes>
+                    <include>com/cloud_idaas/adapter/alibabacloud/pam/version.properties</include>
+                </includes>
+            </resource>
+        </resources>
+    </build>
 
     <dependencies>
         <dependency>
@@ -70,7 +89,7 @@
         <dependency>
             <groupId>com.cloud-idaas</groupId>
             <artifactId>idaas-java-core-sdk</artifactId>
-            <version>0.0.6-beta</version>
+            <version>0.0.9-beta</version>
         </dependency>
         <dependency>
             <groupId>com.google.code.gson</groupId>
