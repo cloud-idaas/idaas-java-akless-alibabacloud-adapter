@@ -8,20 +8,32 @@ import com.aliyun.credentials.utils.ProviderName;
 import com.aliyun.credentials.utils.StringUtils;
 import com.cloud_idaas.adapter.domain.constants.CredentialConstants;
 import com.cloud_idaas.adapter.domain.constants.RequestConstants;
+import com.cloud_idaas.core.cache.CachedResultSupplier;
+import com.cloud_idaas.core.cache.StaleValueBehavior;
+import com.cloud_idaas.core.cache.strategy.NonBlockingPrefetchStrategy;
+import com.cloud_idaas.core.config.HttpConfiguration;
+import com.cloud_idaas.core.config.UserAgentConfig;
+import com.cloud_idaas.core.config.UserAgentContext;
 import com.cloud_idaas.core.domain.constants.HttpConstants;
 import com.cloud_idaas.core.exception.CredentialException;
 import com.cloud_idaas.core.http.*;
 import com.cloud_idaas.core.implementation.authentication.oidc.FileOidcTokenProvider;
 import com.cloud_idaas.core.provider.OidcTokenProvider;
 import com.cloud_idaas.core.util.RequestUtil;
-import com.google.gson.Gson;
+import com.cloud_idaas.core.util.CredentialJsonFields;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsProvider {
+    static final List<String> COMPONENTS = Collections.singletonList(UserAgentConfig.component(
+            IDaaSPamAlibabaCloudCredentialsProvider.class, "version.properties", "idaas-java-akless-alibabacloud-adapter"));
+
 
     /**
      * Default duration for started sessions. Unit of Second
@@ -36,22 +48,31 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
     private volatile String oidcToken;
     private final OidcTokenProvider oidcTokenProvider;
 
-    /**
-     * Unit of millisecond
-     */
-    private int connectTimeout = 10000;
-    private int readTimeout = 5000;
+    private volatile HttpConfiguration httpConfiguration;
+    private volatile HttpClient httpClient;
+    private final Clock clock;
+    private final StaleValueBehavior refreshPolicy;
+    private volatile PamTarget target;
+
+    private final class PamTarget {
+        final String endpoint;
+        final String path;
+        final CachedResultSupplier<CredentialModel> cache;
+
+        PamTarget(String endpoint, String path) {
+            this.endpoint = endpoint;
+            this.path = path;
+            CachedResultSupplier.Builder<CredentialModel> builder = new CachedResultSupplier.Builder<>(() -> loadCredential(this))
+                    .clock(clock).staleValueBehavior(refreshPolicy);
+            if (isAsyncCredentialUpdateEnabled()) builder.prefetchStrategy(new NonBlockingPrefetchStrategy());
+            cache = builder.build();
+        }
+    }
 
     /**
      * The Id of the IDaas instance
      */
     private final String idaasInstanceId;
-    /**
-     * Endpoint of PAM DeveloperAPI
-     */
-    private String developerApiEndpoint;
-    private String developerApiPath;
-
     protected IDaaSPamAlibabaCloudCredentialsProvider(BuilderImpl builder) {
         super(builder);
 
@@ -65,28 +86,50 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
             throw new IllegalArgumentException("RoleArn or environment variable ALIBABA_CLOUD_ROLE_ARN cannot be empty.");
         }
 
-        this.oidcTokenProvider = builder.oidcTokenProvider == null ?
-                new FileOidcTokenProvider(com.aliyun.credentials.utils.AuthUtils.getEnvironmentOIDCTokenFilePath()) : builder.oidcTokenProvider;
+        if (builder.oidcTokenProvider == null) {
+            String oidcFile = com.aliyun.credentials.utils.AuthUtils.getEnvironmentOIDCTokenFilePath();
+            if (StringUtils.isEmpty(oidcFile)) {
+                throw new IllegalArgumentException("oidcTokenProvider or environment OIDC token file cannot be empty.");
+            }
+            this.oidcTokenProvider = new FileOidcTokenProvider(oidcFile);
+        } else {
+            this.oidcTokenProvider = builder.oidcTokenProvider;
+        }
 
-        this.connectTimeout = builder.connectionTimeout == null ? 5000 : builder.connectionTimeout;
-        this.readTimeout = builder.readTimeout == null ? 10000 : builder.readTimeout;
+        this.httpConfiguration = HttpConfiguration.copy(builder.httpConfiguration);
+        if (builder.connectionTimeout != null || builder.readTimeout != null) {
+            requireManagedTimeouts(this.httpConfiguration);
+        }
+        if (builder.connectionTimeout != null) this.httpConfiguration.setConnectTimeout(builder.connectionTimeout);
+        if (builder.readTimeout != null) this.httpConfiguration.setReadTimeout(builder.readTimeout);
+        this.httpClient = HttpClientFactory.createClient(this.httpConfiguration);
 
         this.idaasInstanceId = builder.idaasInstanceId;
         if (StringUtils.isEmpty(this.idaasInstanceId)) {
             throw new IllegalArgumentException("idaas Instance Id cannot be empty.");
         }
-        this.developerApiEndpoint = builder.developerApiEndpoint;
-        this.developerApiPath = String.format(RequestConstants.OBTAIN_ACCESS_CREDENTIAL_PATH, this.idaasInstanceId);
+        this.clock = builder.clock;
+        this.refreshPolicy = builder.policy;
+        this.target = new PamTarget(normalizeEndpoint(builder.developerApiEndpoint),
+                String.format(RequestConstants.OBTAIN_ACCESS_CREDENTIAL_PATH, this.idaasInstanceId));
     }
 
     public static Builder builder() {
-        return new BuilderImpl();
+        return builder(new HttpConfiguration());
+    }
+
+    /** Creates an independent PAM transport using a snapshot of the supplied settings. */
+    public static Builder builder(HttpConfiguration configuration) {
+        return builder(configuration, Clock.systemUTC());
+    }
+
+    static Builder builder(HttpConfiguration configuration, Clock clock) {
+        return new BuilderImpl(configuration, clock);
     }
 
     @Override
     public RefreshResult<CredentialModel> refreshCredentials() {
-        HttpClient client = HttpClientFactory.getDefaultHttpClient();
-        return createCredential(client);
+        return createCredential(httpClient);
     }
 
     public RefreshResult<CredentialModel> createCredential(HttpClient client) {
@@ -94,34 +137,37 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
     }
 
     public RefreshResult<CredentialModel> getNewSessionCredentials(HttpClient client) {
+        return requestWithTarget(client, target);
+    }
+
+    private RefreshResult<CredentialModel> requestWithTarget(HttpClient client, PamTarget requestTarget) {
+        return UserAgentContext.withComponents(COMPONENTS, () -> requestSessionCredentials(client, requestTarget));
+    }
+
+    private RefreshResult<CredentialModel> requestSessionCredentials(HttpClient client, PamTarget requestTarget) {
         String token = oidcTokenProvider.getOidcToken();
         this.oidcToken = token;
         Map<String, String> queries = new HashMap<>();
         queries.put(RequestConstants.CLOUD_ACCOUNT_ROLE_EXTERNAL_ID, this.roleArn);
-        String url = RequestUtil.composeUrl(this.developerApiEndpoint, this.developerApiPath, queries);
+        String url = RequestUtil.composeUrl(requestTarget.endpoint, requestTarget.path, queries);
         Map<String, List<String>> headers = new HashMap<>();
-        headers.put(HttpConstants.AUTHORIZATION_HEADER, Collections.singletonList(HttpConstants.BEARER + HttpConstants.SPACE + HttpConstants.SPACE + token));
+        headers.put(HttpConstants.USER_AGENT, Collections.singletonList(
+                UserAgentConfig.compose(httpConfiguration, null, UserAgentContext.currentComponents())));
+        headers.put(HttpConstants.AUTHORIZATION_HEADER, Collections.singletonList(HttpConstants.BEARER + HttpConstants.SPACE + token));
         HttpRequest httpRequest = new HttpRequest.Builder()
                 .httpMethod(HttpMethod.GET)
                 .url(url)
                 .headers(headers)
+                .redactErrorBody(true)
                 .build();
-        HttpResponse httpResponse = client.send(httpRequest);
-        Gson gson = new Gson();
-        Map<String, Object> map = gson.fromJson(httpResponse.getBody(), Map.class);
-        if (null == map || !map.containsKey(CredentialConstants.CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL)) {
-            throw new CredentialException(String.format("Error retrieving credentials from PAM result: %s.", httpResponse.getBody()));
-        }
-        Map<String, Object> result = (Map<String, Object>)map.get(CredentialConstants.CLOUD_ACCOUNT_ROLE_ACCESS_CREDENTIAL);
-        if (null == result || !result.containsKey(CredentialConstants.ALIBABA_CLOUD_STS_TOKEN)) {
-            throw new CredentialException(String.format("Error retrieving credentials from PAM result: %s.", httpResponse.getBody()));
-        }
-        Map<String, String> stsResult = (Map<String, String>)result.get(CredentialConstants.ALIBABA_CLOUD_STS_TOKEN);
-        if (!stsResult.containsKey(CredentialConstants.PAM_ACCESS_KEY_ID) || !stsResult.containsKey(CredentialConstants.PAM_ACCESS_KEY_SECRET) ||
-                !stsResult.containsKey(CredentialConstants.PAM_SECURITY_TOKEN)) {
-            throw new CredentialException(String.format("Error retrieving credentials from PAM result: %s.", httpResponse.getBody()));
-        }
-        long expiration = RequestUtil.getUTCDate(stsResult.get(CredentialConstants.PAM_EXPIRATION)).getTime();
+        HttpClient checkedClient = HttpClientFactory.forProvider(java.util.Objects.requireNonNull(client, "client"));
+        HttpResponse httpResponse = checkedClient.send(httpRequest);
+        CredentialJsonFields.PamStsCredential stsResult = CredentialJsonFields.readPamSts(httpResponse.getBody(),
+                CredentialConstants.ALIBABA_CLOUD_STS_TOKEN,
+                CredentialConstants.PAM_ACCESS_KEY_ID, CredentialConstants.PAM_ACCESS_KEY_SECRET,
+                CredentialConstants.PAM_SECURITY_TOKEN);
+        long expiration = stsResult.getExpirationMillis();
+        requireUnexpired(expiration);
         CredentialModel credential = CredentialModel.builder()
                 .accessKeyId(stsResult.get(CredentialConstants.PAM_ACCESS_KEY_ID))
                 .accessKeySecret(stsResult.get(CredentialConstants.PAM_ACCESS_KEY_SECRET))
@@ -134,6 +180,36 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
                 .staleTime(getStaleTime(expiration))
                 .build();
 
+    }
+
+    private void requireUnexpired(long expiration) {
+        if (expiration <= clock.millis()) {
+            throw new CredentialException("ExpiredPamCredential", "PAM returned an expired credential.");
+        }
+    }
+
+    private com.cloud_idaas.core.cache.RefreshResult<CredentialModel> loadCredential(PamTarget requestTarget) {
+        CredentialModel credential = requestWithTarget(httpClient, requestTarget).value();
+        Instant expiry = Instant.ofEpochMilli(credential.getExpiration());
+        Duration remaining = Duration.between(clock.instant(), expiry);
+        if (remaining.isNegative() || remaining.isZero()) {
+            throw new CredentialException("ExpiredPamCredential", "PAM returned an expired credential.");
+        }
+        return com.cloud_idaas.core.cache.RefreshResult.builder(credential)
+                .expiresAt(expiry)
+                .staleTime(expiry.minus(remaining.dividedBy(5)))
+                .prefetchTime(expiry.minus(remaining.dividedBy(3)))
+                .build();
+    }
+
+    @Override
+    public CredentialModel getCredentials() {
+        try {
+            return target.cache.get();
+        } catch (com.cloud_idaas.core.exception.CacheException failure) {
+            // Preserve the Alibaba Cloud provider's public failure type for existing SDK callers.
+            throw new com.aliyun.credentials.exception.CredentialException("Failed to refresh credentials.", failure);
+        }
     }
 
     public int getDurationSeconds() {
@@ -160,36 +236,85 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         return oidcTokenProvider;
     }
 
+    /** Returns the configured timeout; an injected client manages its own socket settings. */
     public int getConnectTimeout() {
-        return connectTimeout;
+        return httpConfiguration.getConnectTimeout();
     }
 
-    public void setConnectTimeout(int connectTimeout) {
-        this.connectTimeout = connectTimeout;
+    public synchronized void setConnectTimeout(int connectTimeout) {
+        HttpConfiguration updated = HttpConfiguration.copy(httpConfiguration);
+        updated.setConnectTimeout(connectTimeout);
+        applyTimeouts(updated);
     }
 
+    /** Returns the configured timeout; an injected client manages its own socket settings. */
     public int getReadTimeout() {
-        return readTimeout;
+        return httpConfiguration.getReadTimeout();
     }
 
-    public void setReadTimeout(int readTimeout) {
-        this.readTimeout = readTimeout;
+    public synchronized void setReadTimeout(int readTimeout) {
+        HttpConfiguration updated = HttpConfiguration.copy(httpConfiguration);
+        updated.setReadTimeout(readTimeout);
+        applyTimeouts(updated);
+    }
+
+    private void applyTimeouts(HttpConfiguration updated) {
+        requireManagedTimeouts(updated);
+        HttpClient current = httpClient;
+        this.httpClient = current instanceof DefaultOKHttpClientImp
+                ? ((DefaultOKHttpClientImp) current).withTimeouts(updated.getConnectTimeout(), updated.getReadTimeout())
+                : HttpClientFactory.createClient(updated);
+        this.httpConfiguration = updated;
+    }
+
+    private static void requireManagedTimeouts(HttpConfiguration configuration) {
+        if (configuration.getHttpClient() != null) {
+            throw new UnsupportedOperationException("Configure timeouts directly on the injected HTTP client.");
+        }
     }
 
     public String getDeveloperApiEndpoint() {
-        return developerApiEndpoint;
+        return target.endpoint;
     }
 
-    public void setDeveloperApiEndpoint(String developerApiEndpoint) {
-        this.developerApiEndpoint = developerApiEndpoint;
+    public synchronized void setDeveloperApiEndpoint(String developerApiEndpoint) {
+        String endpoint = normalizeEndpoint(developerApiEndpoint);
+        if (!endpoint.equals(target.endpoint)) {
+            target = new PamTarget(endpoint, target.path);
+        }
+    }
+
+    private static String normalizeEndpoint(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            throw new IllegalArgumentException("developerApiEndpoint cannot be empty.");
+        }
+        String endpoint = value.trim();
+        if (!endpoint.contains("://")) endpoint = "https://" + endpoint;
+        java.net.URI uri = java.net.URI.create(endpoint);
+        if (uri.getHost() == null || uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getFragment() != null
+                || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
+            throw new IllegalArgumentException("developerApiEndpoint must specify an HTTP(S) host and optional base path.");
+        }
+        return endpoint.replaceAll("/+$", "");
     }
 
     public String getDeveloperApiPath() {
-        return developerApiPath;
+        return target.path;
     }
 
-    public void setDeveloperApiPath(String developerApiPath) {
-        this.developerApiPath = developerApiPath;
+    public synchronized void setDeveloperApiPath(String developerApiPath) {
+        if (developerApiPath == null || developerApiPath.trim().isEmpty()) {
+            throw new IllegalArgumentException("developerApiPath cannot be empty.");
+        }
+        String path = developerApiPath.trim();
+        java.net.URI uri = java.net.URI.create(path);
+        if (uri.isAbsolute() || path.startsWith("//") || uri.getRawQuery() != null || uri.getFragment() != null) {
+            throw new IllegalArgumentException("developerApiPath must be a path on the configured endpoint.");
+        }
+        String normalized = path.startsWith("/") ? path : "/" + path;
+        if (!normalized.equals(target.path)) {
+            target = new PamTarget(target.endpoint, normalized);
+        }
     }
 
     @Override
@@ -206,6 +331,15 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
             extends SessionCredentialsProvider.Builder<IDaaSPamAlibabaCloudCredentialsProvider, IDaaSPamAlibabaCloudCredentialsProvider.Builder> {
 
         Builder durationSeconds(Integer durationSeconds);
+
+        /**
+         * Controls fallback to a still-valid STS credential after a blocking refresh failure.
+         * The default preserves compatibility for existing third-party builders. Custom builders
+         * supporting policy selection must override it; the SDK builder already does so.
+         */
+        default Builder staleValueBehavior(StaleValueBehavior policy) {
+            throw new UnsupportedOperationException("This builder does not support configuring the refresh policy");
+        }
 
         Builder idaasInstanceId(String idaasInstanceId);
 
@@ -228,11 +362,26 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
             implements Builder {
         private Integer durationSeconds;
         private String idaasInstanceId;
+        private final HttpConfiguration httpConfiguration;
+        private final Clock clock;
+        private StaleValueBehavior policy = StaleValueBehavior.LENIENT;
+
+        private BuilderImpl(HttpConfiguration configuration, Clock clock) {
+            this.httpConfiguration = HttpConfiguration.copy(java.util.Objects.requireNonNull(configuration, "configuration"));
+            this.clock = java.util.Objects.requireNonNull(clock, "clock");
+        }
+
         private String roleArn;
         private OidcTokenProvider oidcTokenProvider;
         private Integer connectionTimeout;
         private Integer readTimeout;
         private String developerApiEndpoint;
+
+        @Override
+        public Builder staleValueBehavior(StaleValueBehavior policy) {
+            this.policy = java.util.Objects.requireNonNull(policy, "policy");
+            return this;
+        }
 
         @Override
         public Builder durationSeconds(Integer durationSeconds) {
