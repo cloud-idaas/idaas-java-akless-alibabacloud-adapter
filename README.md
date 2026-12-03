@@ -20,7 +20,7 @@ Java SDK for the IDaaS (Identity as a Service) AKless Adapter — obtain STS tem
 
 - Java >= 8
 - Dependencies:
-  - idaas-java-core-sdk >= 0.0.9-beta
+  - idaas-java-core-sdk >= 0.0.10-beta
 
 ## Installation
 
@@ -30,7 +30,7 @@ Add the following dependency to your `pom.xml`:
 <dependency>
     <groupId>com.cloud-idaas</groupId>
     <artifactId>idaas-java-akless-alibabacloud-adapter</artifactId>
-    <version>0.0.3-beta</version>
+    <version>0.0.4-beta</version>
 </dependency>
 ```
 
@@ -63,6 +63,8 @@ This SDK depends on [idaas-java-core-sdk](https://mvnrepository.com/artifact/com
    ```
 
 ## Quick Start
+
+To request a specific STS lifetime through the factory, see the [STS duration examples](examples/sts-duration.md).
 
 The simplest way to use this SDK is through the `IDaaSPamAklessCredentialFactory` factory class:
 

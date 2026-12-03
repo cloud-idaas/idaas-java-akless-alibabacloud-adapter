@@ -20,7 +20,7 @@ IDaaS（身份即服务）AKless 适配器的 Java SDK —— 通过 IDaaS PAM�
 
 - Java >= 8
 - 依赖：
-  - idaas-java-core-sdk >= 0.0.9-beta
+  - idaas-java-core-sdk >= 0.0.10-beta
 
 ## 安装
 
@@ -30,7 +30,7 @@ IDaaS（身份即服务）AKless 适配器的 Java SDK —— 通过 IDaaS PAM�
 <dependency>
     <groupId>com.cloud-idaas</groupId>
     <artifactId>idaas-java-akless-alibabacloud-adapter</artifactId>
-    <version>0.0.3-beta</version>
+    <version>0.0.4-beta</version>
 </dependency>
 ```
 
@@ -63,6 +63,8 @@ IDaaS（身份即服务）AKless 适配器的 Java SDK —— 通过 IDaaS PAM�
    ```
 
 ## 快速开始
+
+如需通过 Factory 指定 STS 有效期，请参阅 [STS 有效期示例](examples/sts-duration.md)。
 
 最简单的使用方式是通过 `IDaaSPamAklessCredentialFactory` 工厂类：
 

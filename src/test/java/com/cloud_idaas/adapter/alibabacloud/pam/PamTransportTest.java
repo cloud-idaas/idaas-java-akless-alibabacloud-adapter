@@ -35,9 +35,130 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class PamTransportTest {
-    private static final String COMPONENT = "idaas-java-akless-alibabacloud-adapter/0.0.3-beta";
+    private static final String COMPONENT = "idaas-java-akless-alibabacloud-adapter/0.0.4-beta";
     private static final String STS_RESPONSE = "{\"cloudAccountRoleAccessCredential\":{\"alibabaCloudStsToken\":{\"accessKeyId\":\"sample\",\"accessKeySecret\":\"sample\",\"securityToken\":\"sample\",\"expiration\":\"2099-01-01T00:00:00Z\"}}}";
     private static final String JWT = "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.";
+
+    private static IDaaSPamAlibabaCloudCredentialsProvider.Builder durationBuilder(AtomicReference<String> query) {
+        HttpConfiguration http = new HttpConfiguration();
+        http.setHttpClient(request -> {
+            query.set(java.net.URI.create(request.getUrl()).getRawQuery());
+            return new HttpResponse(200, STS_RESPONSE);
+        });
+        return IDaaSPamAlibabaCloudCredentialsProvider.builder(http).roleArn("role").idaasInstanceId("fixture")
+                .developerApiEndpoint("example.invalid").oidcTokenProvider(() -> "fixture");
+    }
+
+    @Test
+    void factoryRejectsInvalidDurationBeforeLookingUpCore() {
+        IDaaSCredentialProviderFactory.reset();
+        assertThrows(IllegalArgumentException.class,
+                () -> IDaaSPamAklessCredentialFactory.getAlibabaCloudCredentialsProvider("role", 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> IDaaSPamAklessCredentialFactory.getOSSV1CredentialProvider("role", 899));
+        assertThrows(IllegalArgumentException.class,
+                () -> IDaaSPamAklessCredentialFactory.getOSSV2CredentialProvider("role", 43201));
+        assertThrows(IllegalArgumentException.class,
+                () -> IDaaSPamAklessCredentialFactory.getSLSCredentialProvider("role", 0));
+    }
+
+    @Test
+    void durationIsOnlySentWhenConfigured() {
+        AtomicReference<String> query = new AtomicReference<>();
+        IDaaSPamAlibabaCloudCredentialsProvider.Builder builder = durationBuilder(query);
+        builder.build().refreshCredentials();
+        assertEquals("cloudAccountRoleExternalId=role", query.get());
+        for (int seconds : new int[]{900, 3600, 43200}) {
+            builder.durationSeconds(seconds).build().refreshCredentials();
+            assertTrue(java.util.Arrays.asList(query.get().split("&")).contains("durationSeconds=" + seconds));
+        }
+        builder.durationSeconds(null).build().refreshCredentials();
+        assertEquals("cloudAccountRoleExternalId=role", query.get());
+    }
+
+    @Test
+    void prefetchRunsOffCallerAndStaleRefreshRunsOnCaller() throws Exception {
+        verifyRefreshThreads(true);
+    }
+
+    @Test
+    void explicitBlockingPrefetchRunsOnCaller() throws Exception {
+        verifyRefreshThreads(false);
+    }
+
+    private void verifyRefreshThreads(boolean useDefaultStrategy) throws Exception {
+        Instant start = Instant.parse("2098-12-31T12:00:00Z");
+        AtomicReference<Instant> now = new AtomicReference<>(start);
+        Clock clock = new Clock() {
+            public Instant instant() { return now.get(); }
+            public ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return this; }
+        };
+        java.util.concurrent.CountDownLatch prefetched = new java.util.concurrent.CountDownLatch(1);
+        AtomicReference<Thread> refreshThread = new AtomicReference<>();
+        AtomicInteger attempts = new AtomicInteger();
+        HttpConfiguration http = new HttpConfiguration();
+        http.setHttpClient(request -> {
+            if (attempts.incrementAndGet() == 1) return new HttpResponse(200, STS_RESPONSE);
+            refreshThread.set(Thread.currentThread());
+            prefetched.countDown();
+            return new HttpResponse(503, "");
+        });
+        IDaaSPamAlibabaCloudCredentialsProvider.Builder builder = IDaaSPamAlibabaCloudCredentialsProvider.builder(http, clock)
+                .durationSeconds(900).roleArn("role").idaasInstanceId("instance")
+                .developerApiEndpoint("example.invalid").oidcTokenProvider(() -> "fixture");
+        if (!useDefaultStrategy) builder.asyncCredentialUpdateEnabled(false);
+        IDaaSPamAlibabaCloudCredentialsProvider provider = builder.build();
+        Object original = provider.getCredentials();
+        now.set(start.plusSeconds(8 * 3600 - 1));
+        assertSame(original, provider.getCredentials());
+        assertEquals(1, attempts.get());
+        // The PAM response had 12 hours left, so prefetch starts exactly 8 hours later.
+        now.set(start.plusSeconds(8 * 3600));
+        assertSame(original, provider.getCredentials());
+        assertTrue(prefetched.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        if (useDefaultStrategy) {
+            assertNotSame(Thread.currentThread(), refreshThread.get());
+        } else {
+            assertSame(Thread.currentThread(), refreshThread.get());
+        }
+        // At 4/5, a failed synchronous refresh may still reuse the unexpired STS.
+        now.set(start.plusSeconds(12 * 3600 * 4 / 5));
+        assertSame(original, provider.getCredentials());
+        assertSame(Thread.currentThread(), refreshThread.get());
+        assertEquals(3, attempts.get());
+    }
+
+    @Test
+    void rejectsDurationsOutsideTheEiamRange() {
+        IDaaSPamAlibabaCloudCredentialsProvider.Builder builder = durationBuilder(new AtomicReference<>());
+        assertThrows(IllegalArgumentException.class, () -> builder.durationSeconds(899).build());
+        assertThrows(IllegalArgumentException.class, () -> builder.durationSeconds(43201).build());
+    }
+
+    @Test
+    void legacyFieldAndSetterAffectSubsequentStsRequests() {
+        AtomicReference<String> query = new AtomicReference<>();
+        IDaaSPamAlibabaCloudCredentialsProvider provider = durationBuilder(query).build();
+        assertEquals(3600, provider.getDurationSeconds());
+        provider.durationSeconds = 1800;
+        provider.refreshCredentials();
+        assertTrue(java.util.Arrays.asList(query.get().split("&")).contains("durationSeconds=1800"));
+
+        provider.durationSeconds = 899;
+        provider.refreshCredentials();
+        assertEquals("cloudAccountRoleExternalId=role", query.get());
+        assertEquals(899, provider.getDurationSeconds());
+
+        provider.setDurationSeconds(3600);
+        assertThrows(IllegalArgumentException.class, () -> provider.setDurationSeconds(43201));
+        provider.refreshCredentials();
+        assertTrue(java.util.Arrays.asList(query.get().split("&")).contains("durationSeconds=3600"));
+        provider.setDurationSeconds(900);
+        provider.durationSeconds = 43201;
+        provider.refreshCredentials();
+        assertTrue(java.util.Arrays.asList(query.get().split("&")).contains("durationSeconds=900"));
+    }
 
     @Test
     void missingOrUnfilteredVersionFallsBackWithoutBlockingAuthentication() {
@@ -92,7 +213,7 @@ public class PamTransportTest {
             assertEquals(Collections.singletonList("Bearer test-assertion"), captured.get().get("Authorization"));
             List<String> ua = captured.get().get("User-Agent");
             assertEquals(1, ua.size());
-            assertTrue(ua.get(0).contains("idaas-java-core-sdk/0.0.9-beta"));
+            assertTrue(ua.get(0).contains("idaas-java-core-sdk/0.0.10-beta"));
             assertTrue(ua.get(0).contains("test-wrapper/1"));
             assertTrue(ua.get(0).contains("app/wire"));
             assertFalse(ua.get(0).contains("hostname/"));
@@ -319,7 +440,11 @@ public class PamTransportTest {
                 .replace("\"accessKeySecret\":\"sample\"", "\"accessKeySecret\":\"fixture-secret\"")
                 .replace("\"securityToken\":\"sample\"", "\"securityToken\":\"fixture-session\"");
         HttpConfiguration http = new HttpConfiguration();
-        http.setHttpClient(request -> new HttpResponse(200, sts));
+        List<String> pamQueries = new ArrayList<>();
+        http.setHttpClient(request -> {
+            pamQueries.add(java.net.URI.create(request.getUrl()).getRawQuery());
+            return new HttpResponse(200, sts);
+        });
         IDaaSClientConfig cfg = config(assertion, http);
         cfg.getAuthnConfiguration().setAuthnMethod(TokenAuthnMethod.PLUGIN);
         cfg.getAuthnConfiguration().setPluginName("fixture-plugin");
@@ -345,6 +470,21 @@ public class PamTransportTest {
             assertEquals("fixture-id", sls.getAccessKeyId());
             assertEquals("fixture-secret", sls.getAccessKeySecret());
             assertEquals("fixture-session", sls.getSecurityToken());
+
+            IDaaSPamAklessCredentialFactory.getAlibabaCloudCredentialsProvider("role", null).getCredentials();
+            IDaaSPamAklessCredentialFactory.getAlibabaCloudCredentialsProvider("role", 1800).getCredentials();
+            IDaaSPamAklessCredentialFactory.getOSSV1CredentialProvider("role", 1800).getCredentials();
+            IDaaSPamAklessCredentialFactory.getOSSV2CredentialProvider("role", 1800).getCredentials();
+            IDaaSPamAklessCredentialFactory.getSLSCredentialProvider("role", 1800).getCredentials();
+            assertThrows(IllegalArgumentException.class,
+                    () -> IDaaSPamAklessCredentialFactory.getOSSV1CredentialProvider("role", 899));
+            assertEquals(8, pamQueries.size());
+            for (String query : pamQueries.subList(0, 4)) {
+                assertEquals("cloudAccountRoleExternalId=role", query);
+            }
+            for (String query : pamQueries.subList(4, 8)) {
+                assertTrue(java.util.Arrays.asList(query.split("&")).contains("durationSeconds=1800"));
+            }
         } finally {
             IDaaSCredentialProviderFactory.reset();
         }
@@ -375,7 +515,7 @@ public class PamTransportTest {
                     if (policy != null) cfg.setStaleValueBehavior(policy);
                     IDaaSCredentialProviderFactory.reset();
                     IDaaSCredentialProviderFactory.configure(cfg);
-                    provider = IDaaSPamAklessCredentialFactory.getAlibabaCloudCredentialsProvider("role", clock);
+                    provider = IDaaSPamAklessCredentialFactory.getAlibabaCloudCredentialsProvider("role", null, clock);
                 } else {
                     IDaaSPamAlibabaCloudCredentialsProvider.Builder builder =
                             IDaaSPamAlibabaCloudCredentialsProvider.builder(http, clock).roleArn("role")

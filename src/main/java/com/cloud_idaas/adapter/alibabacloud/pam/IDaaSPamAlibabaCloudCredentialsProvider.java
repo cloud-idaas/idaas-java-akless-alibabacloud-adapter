@@ -35,10 +35,17 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
             IDaaSPamAlibabaCloudCredentialsProvider.class, "version.properties", "idaas-java-akless-alibabacloud-adapter"));
 
 
+    private static final int DEFAULT_DURATION_SECONDS = 3600;
+    private static final int MIN_DURATION_SECONDS = 900;
+    private static final int MAX_DURATION_SECONDS = 43200;
+
     /**
-     * Default duration for started sessions. Unit of Second
+     * Legacy duration in seconds. Out-of-range direct writes preserve any builder or setter configuration.
+     * Use the builder or setter to validate a requested duration or explicitly request 3600 seconds.
      */
-    public int durationSeconds = 3600;
+    public volatile int durationSeconds = DEFAULT_DURATION_SECONDS;
+    private final Object durationLock = new Object();
+    private Integer explicitlyConfiguredDuration;
 
     /**
      * The arn of the role to be assumed.
@@ -76,9 +83,8 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
     protected IDaaSPamAlibabaCloudCredentialsProvider(BuilderImpl builder) {
         super(builder);
 
-        this.durationSeconds = (builder.durationSeconds == null ? 3600 : builder.durationSeconds);
-        if (this.durationSeconds < 900) {
-            throw new IllegalArgumentException("Session duration should be in the range of 900s - max session duration.");
+        if (builder.durationSeconds != null) {
+            configureDuration(builder.durationSeconds);
         }
 
         this.roleArn = builder.roleArn == null ? com.aliyun.credentials.utils.AuthUtils.getEnvironmentRoleArn() : builder.roleArn;
@@ -149,6 +155,16 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         this.oidcToken = token;
         Map<String, String> queries = new HashMap<>();
         queries.put(RequestConstants.CLOUD_ACCOUNT_ROLE_EXTERNAL_ID, this.roleArn);
+        synchronized (durationLock) {
+            int seconds = durationSeconds;
+            Integer requested = explicitlyConfiguredDuration;
+            if (isValidDuration(seconds) && (requested != null || seconds != DEFAULT_DURATION_SECONDS)) {
+                requested = seconds;
+            }
+            if (requested != null) {
+                queries.put(RequestConstants.DURATION_SECONDS, requested.toString());
+            }
+        }
         String url = RequestUtil.composeUrl(requestTarget.endpoint, requestTarget.path, queries);
         Map<String, List<String>> headers = new HashMap<>();
         headers.put(HttpConstants.USER_AGENT, Collections.singletonList(
@@ -197,6 +213,8 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         }
         return com.cloud_idaas.core.cache.RefreshResult.builder(credential)
                 .expiresAt(expiry)
+                // Keep the calculated STS refresh thresholds free of Core cache jitter.
+                .preserveRefreshTimes()
                 .staleTime(expiry.minus(remaining.dividedBy(5)))
                 .prefetchTime(expiry.minus(remaining.dividedBy(3)))
                 .build();
@@ -212,12 +230,42 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         }
     }
 
+    /**
+     * Returns the legacy field value. A default or out-of-range direct write can differ from
+     * the value sent to PAM. Use the builder or setter to request an explicit duration.
+     */
     public int getDurationSeconds() {
         return durationSeconds;
     }
 
+    private static boolean isValidDuration(int seconds) {
+        return seconds >= MIN_DURATION_SECONDS && seconds <= MAX_DURATION_SECONDS;
+    }
+
+    static int checkedDuration(int seconds) {
+        if (!isValidDuration(seconds)) {
+            throw new IllegalArgumentException("durationSeconds must be between " + MIN_DURATION_SECONDS
+                    + " and " + MAX_DURATION_SECONDS + " inclusive.");
+        }
+        return seconds;
+    }
+
+    /**
+     * Sets the duration for subsequent PAM requests. Cached credentials keep their original expiration
+     * and refresh schedule.
+     *
+     * @throws IllegalArgumentException if the duration is outside 900 to 43200 seconds
+     */
     public void setDurationSeconds(int durationSeconds) {
-        this.durationSeconds = durationSeconds;
+        configureDuration(durationSeconds);
+    }
+
+    private void configureDuration(int durationSeconds) {
+        int seconds = checkedDuration(durationSeconds);
+        synchronized (durationLock) {
+            this.durationSeconds = seconds;
+            this.explicitlyConfiguredDuration = seconds;
+        }
     }
 
     public String getIdaasInstanceId() {
@@ -330,6 +378,7 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
     public interface Builder
             extends SessionCredentialsProvider.Builder<IDaaSPamAlibabaCloudCredentialsProvider, IDaaSPamAlibabaCloudCredentialsProvider.Builder> {
 
+        /** Requests 900 to 43200 seconds, subject to the cloud role's limit. Null uses the server default. */
         Builder durationSeconds(Integer durationSeconds);
 
         /**
@@ -367,6 +416,7 @@ public class IDaaSPamAlibabaCloudCredentialsProvider extends SessionCredentialsP
         private StaleValueBehavior policy = StaleValueBehavior.LENIENT;
 
         private BuilderImpl(HttpConfiguration configuration, Clock clock) {
+            asyncCredentialUpdateEnabled(true);
             this.httpConfiguration = HttpConfiguration.copy(java.util.Objects.requireNonNull(configuration, "configuration"));
             this.clock = java.util.Objects.requireNonNull(clock, "clock");
         }
